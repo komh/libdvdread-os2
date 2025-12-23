@@ -1,6 +1,8 @@
 /*
- * Copyright (C) 2002 Samuel Hocevar <sam@zoy.org>,
- *                    Håkan Hjort <d95hjort@dtek.chalmers.se>
+ * Copyright (C) 2002-2025 Samuel Hocevar <sam@zoy.org>,
+ *                         Håkan Hjort <d95hjort@dtek.chalmers.se>
+ *                         Jean-Baptiste Kempf <jb@videolan.org>
+ *                         VideoLAN
  *
  * This file is part of libdvdread.
  *
@@ -20,20 +22,31 @@
  */
 
 #include "config.h"                  /* Required for HAVE_DVDCSS_DVDCSS_H */
-#include <stdio.h>                               /* fprintf */
-#include <stdlib.h>                              /* free */
-#include <fcntl.h>                               /* open */
-#include <unistd.h>                              /* lseek */
+#include <stdio.h>                   /* fprintf */
+#include <stdlib.h>                  /* free */
+#include <fcntl.h>                   /* open */
+#include <unistd.h>                  /* lseek */
 #include <string.h>                  /* strerror */
 #include <errno.h>
+#include <assert.h>
+
+#if defined(_WIN32)
+# include <winapifamily.h>
+# if !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+#  if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x602
+#   undef _WIN32_WINNT
+#   define _WIN32_WINNT 0x602 /* LoadPackagedLibrary is Win8 APP Family */
+#  endif
+# endif
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
 #include "../msvc/contrib/win32_cs.h"
+#include <io.h>                      /* _wopen */
 #endif
 
 #include "dvdread/dvd_reader.h"      /* DVD_VIDEO_LB_LEN */
-#include "dvdread_internal.h"
 #include "dvd_input.h"
 #include "logger.h"
 
@@ -45,6 +58,7 @@ int         (*dvdinput_close) (dvd_input_t);
 int         (*dvdinput_seek)  (dvd_input_t, int);
 int         (*dvdinput_title) (dvd_input_t, int);
 int         (*dvdinput_read)  (dvd_input_t, void *, int, int);
+int         (*dvdinput_init)  (dvd_input_t, uint8_t* mkb);
 
 #ifdef HAVE_DVDCSS_DVDCSS_H
 /* linking to libdvdcss */
@@ -55,15 +69,26 @@ int         (*dvdinput_read)  (dvd_input_t, void *, int, int);
 # define DVDcss_close   dvdcss_close
 # define DVDcss_seek    dvdcss_seek
 # define DVDcss_read    dvdcss_read
+/* linking cpxm functions*/
+#ifdef HAVE_DVDCSS_DVDCPXM_H
+# include <dvdcss/dvdcpxm.h>
+# define DVDcpxm_open_stream(a, b) \
+    dvdcpxm_open_stream((void*)(a), (dvdcss_stream_cb*)(b))
+# define DVDcpxm_open(a) dvdcss_open((char*)(a))
+# define DVDcpxm_close   dvdcpxm_close
+# define DVDcpxm_seek    dvdcpxm_seek
+# define DVDcpxm_read    dvdcpxm_read
+# define DVDcpxm_init    dvdcpxm_init
+#endif
 #else
 
 /* dlopening libdvdcss */
-# if defined(HAVE_DLFCN_H) && !defined(USING_BUILTIN_DLFCN)
+# if defined(HAVE_DLFCN_H)
 #  include <dlfcn.h>
 # else
 #   if defined(_WIN32)
-/* Only needed on MINGW at the moment */
-#    include "../msvc/contrib/dlfcn.c"
+#    define dlsym(h, name)  (void*)GetProcAddress(h, name)
+#    define dlclose(h)      FreeLibrary(h)
 #   endif
 # endif
 
@@ -75,6 +100,16 @@ static int      (*DVDcss_close) (dvdcss_t);
 static int      (*DVDcss_seek)  (dvdcss_t, int, int);
 static int      (*DVDcss_read)  (dvdcss_t, void *, int, int);
 #define DVDCSS_SEEK_KEY (1 << 1)
+/* function to setup the cpxm struct */
+#ifdef HAVE_DVDCSS_DVDCPXM_H
+static dvdcss_t (*DVDcpxm_open_stream) (void *, dvdcss_stream_cb *);
+static dvdcss_t (*DVDcpxm_open)  (const char *);
+static int      (*DVDcpxm_close) (dvdcss_t);
+static int      (*DVDcpxm_seek)  (dvdcss_t, int, int);
+static int      (*DVDcpxm_read)  (dvdcss_t, void *, int, int);
+static int      (*DVDcpxm_init)  (dvdcss_t, uint8_t* p_mkb);
+#endif
+
 #endif
 
 #ifdef _WIN32
@@ -93,16 +128,21 @@ static int open_win32(const char *path, int flags)
 }
 #endif
 
-/* The DVDinput handle, add stuff here for new input methods. */
+/* The DVDinput handle, add stuff here for new input methods.
+ * NOTE: All members of this structure must be initialized in dvd_input_New
+ */
 struct dvd_input_s {
   /* libdvdcss handle */
   dvdcss_t dvdcss;
   /* */
   void *priv;
   dvd_logger_cb *logcb;
+  off_t ipos;
 
   /* dummy file input */
   int fd;
+  /* stream input */
+  dvd_reader_stream_cb *stream_cb;
 };
 
 static dvd_input_t dvd_input_New(void *priv, dvd_logger_cb *logcb)
@@ -112,6 +152,12 @@ static dvd_input_t dvd_input_New(void *priv, dvd_logger_cb *logcb)
   {
       dev->priv = priv;
       dev->logcb = logcb;
+      dev->ipos = 0;
+
+      /* Initialize all inputs to safe defaults */
+      dev->dvdcss = NULL;
+      dev->fd = -1;
+      dev->stream_cb = NULL;
   }
   return dev;
 }
@@ -194,26 +240,77 @@ static int css_close(dvd_input_t dev)
   return ret;
 }
 
+#ifdef HAVE_DVDCSS_DVDCPXM_H
+/**
+ * seek into the device.
+ */
+static int cpxm_seek(dvd_input_t dev, int blocks)
+{
+  /* DVDINPUT_NOFLAGS should match the DVDCSS_NOFLAGS value. */
+  return DVDcpxm_seek(dev->dvdcss, blocks, DVDINPUT_NOFLAGS);
+}
+
+/**
+ * read data from the device.
+ */
+static int cpxm_read(dvd_input_t dev, void *buffer, int blocks, int flags)
+{
+  return DVDcpxm_read(dev->dvdcss, buffer, blocks, flags);
+}
+
+static int cpxm_close(dvd_input_t dev)
+{
+  int ret;
+
+  ret = DVDcpxm_close(dev->dvdcss);
+
+  free(dev);
+
+  return ret;
+}
+
+/**
+ * Setup Datastructure.
+ */
+static int cpxm_init(dvd_input_t dev, uint8_t* p_mkb )
+{
+  return DVDcpxm_init(dev->dvdcss, p_mkb);
+}
+#endif /* CPXM */
+
 /**
  * initialize and open a DVD device or file.
  */
 static dvd_input_t file_open(void *priv, dvd_logger_cb *logcb,
                              const char *target,
-                             dvd_reader_stream_cb *stream_cb UNUSED)
+                             dvd_reader_stream_cb *stream_cb)
 {
   dvd_input_t dev;
 
-  if(target == NULL)
-    return NULL;
   /* Allocate the library structure */
   dev = dvd_input_New(priv, logcb);
   if(dev == NULL) {
-    DVDReadLog(priv, logcb, DVD_LOGGER_LEVEL_ERROR,
-               "Could not allocate memory.");
+    DVDReadLog(priv, logcb, DVD_LOGGER_LEVEL_ERROR, "Could not allocate memory.");
     return NULL;
   }
 
+  /* Initialize with stream callback if it is specified */
+  if (stream_cb) {
+    if (!stream_cb->pf_read || !stream_cb->pf_seek) {
+      DVDReadLog(priv, logcb, DVD_LOGGER_LEVEL_ERROR,
+              "Stream callback provided but lacks of pf_read or pf_seek methods.");
+      free(dev);
+      return NULL;
+    }
+    dev->stream_cb = stream_cb;
+    return dev;
+  }
+
   /* Open the device */
+  if(target == NULL) {
+    free(dev);
+    return NULL;
+  }
 #if defined(_WIN32)
   dev->fd = open_win32(target, O_RDONLY | O_BINARY);
 #elif defined(__OS2__)
@@ -254,14 +351,38 @@ static dvd_input_t file_open(void *priv, dvd_logger_cb *logcb,
  */
 static int file_seek(dvd_input_t dev, int blocks)
 {
-  off_t pos;
+  off_t pos = -1;
 
-  pos = lseek(dev->fd, (off_t)blocks * (off_t)DVD_VIDEO_LB_LEN, SEEK_SET);
+  if(dev->ipos == blocks)
+  {
+    /* We are already in position */
+    return blocks;
+  }
+
+  if (dev->stream_cb) {
+    /* Returns 0 on successful completion and -1 on error */
+    pos = dev->stream_cb->pf_seek(dev->priv, (off_t)blocks * (off_t)DVD_VIDEO_LB_LEN);
+
+    if (!pos) {
+      dev->ipos = blocks;
+    }
+  } else {
+    /* Returns position as the number of bytes from beginning of file
+     * or -1 on error
+     */
+    pos = lseek(dev->fd, (off_t)blocks * (off_t)DVD_VIDEO_LB_LEN, SEEK_SET);
+
+    if (pos >= 0) {
+      dev->ipos = pos / DVD_VIDEO_LB_LEN;
+    }
+  }
+
   if(pos < 0) {
     return pos;
   }
+
   /* assert pos % DVD_VIDEO_LB_LEN == 0 */
-  return (int) (pos / DVD_VIDEO_LB_LEN);
+  return (int) dev->ipos;
 }
 
 /**
@@ -276,38 +397,50 @@ static int file_title(dvd_input_t dev UNUSED, int block UNUSED)
  * read data from the device.
  */
 static int file_read(dvd_input_t dev, void *buffer, int blocks,
-		     int flags UNUSED)
+                     int flags UNUSED)
 {
-  size_t len, bytes;
+  size_t len, bytes, blocks_read;
 
   len = (size_t)blocks * DVD_VIDEO_LB_LEN;
   bytes = 0;
+  blocks_read = 0;
 
   while(len > 0) {
-    ssize_t ret = read(dev->fd, ((char*)buffer) + bytes, len);
+    ssize_t ret = -1;
+
+    /* Perform read based on the input type */
+    if (dev->stream_cb) {
+      /* Returns the number of bytes read or -1 on error */
+      ret = dev->stream_cb->pf_read(dev->priv, ((char*)buffer) + bytes, len);
+    } else {
+      /* Returns the number of bytes read or -1 on error */
+      ret = read(dev->fd, ((char*)buffer) + bytes, len);
+    }
 
     if(ret < 0) {
       /* One of the reads failed, too bad.  We won't even bother
        * returning the reads that went OK, and as in the POSIX spec
        * the file position is left unspecified after a failure. */
+      dev->ipos = -1;
       return ret;
     }
 
     if(ret == 0) {
       /* Nothing more to read.  Return all of the whole blocks, if any.
        * Adjust the file position back to the previous block boundary. */
-      off_t over_read = -(bytes % DVD_VIDEO_LB_LEN);
-      off_t pos = lseek(dev->fd, over_read, SEEK_CUR);
-      if(pos % 2048 != 0)
-          DVDReadLog(dev->priv, dev->logcb, DVD_LOGGER_LEVEL_WARN,
-                     "lseek not multiple of 2048! Something is wrong!");
-      return (int) (bytes / DVD_VIDEO_LB_LEN);
+      ret = file_seek(dev, dev->ipos + blocks_read);
+      if(ret < 0)
+        return ret;
+
+      return (int) blocks_read;
     }
 
     len -= ret;
     bytes += ret;
+    blocks_read = bytes / DVD_VIDEO_LB_LEN;
   }
 
+  dev->ipos += blocks_read;
   return blocks;
 }
 
@@ -316,27 +449,32 @@ static int file_read(dvd_input_t dev, void *buffer, int blocks,
  */
 static int file_close(dvd_input_t dev)
 {
-  int ret;
+  int ret = 0;
 
-  ret = close(dev->fd);
+  /* close file if it was open */
+
+  if (dev->fd >= 0) {
+    ret = close(dev->fd);
+  }
 
   free(dev);
 
   return ret;
 }
 
-
 /**
  * Setup read functions with either libdvdcss or minimal DVD access.
  */
-int dvdinput_setup(void *priv, dvd_logger_cb *logcb)
+int dvdinput_setup(void *priv, dvd_logger_cb *logcb, dvd_type_t dvda_flag)
 {
   void *dvdcss_library = NULL;
 
-#ifdef HAVE_DVDCSS_DVDCSS_H
+#ifdef HAVE_DVDCSS_DVDCPXM_H
   /* linking to libdvdcss */
   dvdcss_library = &dvdcss_library;  /* Give it some value != NULL */
-
+#elif defined( HAVE_DVDCSS_DVDCSS_H )
+  if (dvda_flag == DVD_V )
+    dvdcss_library = &dvdcss_library;  /* Give it some value != NULL */
 #else
   /* dlopening libdvdcss */
 
@@ -346,42 +484,105 @@ int dvdinput_setup(void *priv, dvd_logger_cb *logcb)
   #define CSS_LIB "libdvdcss-2.dll"
 #elif defined(__OS2__)
   #define CSS_LIB "dvdcss2.dll"
+#elif defined(__OpenBSD__)
+  #define CSS_LIB "libdvdcss.so"
 #else
   #define CSS_LIB "libdvdcss.so.2"
 #endif
-  dvdcss_library = dlopen(CSS_LIB, RTLD_LAZY);
 
-  if(dvdcss_library != NULL) {
-#if defined(__OpenBSD__) && !defined(__ELF__) || defined(__OS2__)
+#define WIDEN_(x) L ## x
+#define WIDEN(x) WIDEN_(x)
+
+#ifdef __OS2__
 #define U_S "_"
 #else
 #define U_S
 #endif
-    DVDcss_open_stream = (dvdcss_t (*)(void *, dvdcss_stream_cb *))
-      dlsym(dvdcss_library, U_S "dvdcss_open_stream");
-    DVDcss_open = (dvdcss_t (*)(const char*))
-      dlsym(dvdcss_library, U_S "dvdcss_open");
-    DVDcss_close = (int (*)(dvdcss_t))
-      dlsym(dvdcss_library, U_S "dvdcss_close");
-    DVDcss_seek = (int (*)(dvdcss_t, int, int))
-      dlsym(dvdcss_library, U_S "dvdcss_seek");
-    DVDcss_read = (int (*)(dvdcss_t, void*, int, int))
-      dlsym(dvdcss_library, U_S "dvdcss_read");
 
-    if(dlsym(dvdcss_library, U_S "dvdcss_crack")) {
-      DVDReadLog(priv, logcb, DVD_LOGGER_LEVEL_ERROR,
-                 "Old (pre-0.0.2) version of libdvdcss found. "
-                "libdvdread: You should get the latest version from "
-                "http://www.videolan.org/" );
-      dlclose(dvdcss_library);
-      dvdcss_library = NULL;
-    } else if(!DVDcss_open || !DVDcss_close || !DVDcss_seek
-              || !DVDcss_read) {
-      DVDReadLog(priv, logcb, DVD_LOGGER_LEVEL_ERROR,
-                 "Missing symbols in %s, "
-                "this shouldn't happen !", CSS_LIB);
-      dlclose(dvdcss_library);
-      dvdcss_library = NULL;
+/* Actually dlopen */
+#if defined(_WIN32)
+# if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+    UINT em;
+    /* First assume the dso/dll's required by -this- dso are sitting in the
+     * same path or can be found in the usual places.  Failing that, let's
+     * let that dso look in the apache root.
+     */
+    em = SetErrorMode(SEM_FAILCRITICALERRORS);
+    dvdcss_library = LoadLibraryExA(CSS_LIB, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!dvdcss_library)
+    {
+        SetLastError(0); // clear the last error
+        dvdcss_library = LoadLibraryExA(CSS_LIB, NULL, 0);
+    }
+    SetErrorMode(em);
+    SetLastError(0); // clear the last error
+# else /* WINAPI_PARTITION_DESKTOP */
+    dvdcss_library = LoadPackagedLibrary(WIDEN(CSS_LIB), 0);
+# endif /* WINAPI_PARTITION_DESKTOP */
+#else
+  dvdcss_library = dlopen(CSS_LIB, RTLD_LAZY);
+#endif
+
+  /* Locate the functions, DVD_V or DVD_A */
+  if(dvdcss_library != NULL) {
+    /* functions should have the same template*/
+    switch(dvda_flag) {
+      case DVD_V:
+      /* hybrid discs encrypt video tracks with css*/
+        DVDcss_open_stream = (dvdcss_t (*)(void *, dvdcss_stream_cb *))
+          dlsym(dvdcss_library, U_S "dvdcss_open_stream");
+        DVDcss_open = (dvdcss_t (*)(const char*))
+          dlsym(dvdcss_library, U_S "dvdcss_open");
+        DVDcss_close = (int (*)(dvdcss_t))
+          dlsym(dvdcss_library, U_S "dvdcss_close");
+        DVDcss_seek = (int (*)(dvdcss_t, int, int))
+          dlsym(dvdcss_library, U_S "dvdcss_seek");
+        DVDcss_read = (int (*)(dvdcss_t, void*, int, int))
+          dlsym(dvdcss_library, U_S "dvdcss_read");
+        if(dlsym(dvdcss_library, U_S "dvdcss_crack")) {
+          DVDReadLog(priv, logcb, DVD_LOGGER_LEVEL_ERROR,
+                     "Old (pre-0.0.2) version of libdvdcss found. "
+                    "libdvdread: You should get the latest version from "
+                    "https://www.videolan.org/" );
+        } else if( ( !DVDcss_open || !DVDcss_close || !DVDcss_seek
+            || !DVDcss_read ) &&  dvda_flag == DVD_V ) {
+          DVDReadLog(priv, logcb, DVD_LOGGER_LEVEL_ERROR,
+                     "Missing symbols in %s, "
+                    "this shouldn't happen !", CSS_LIB);
+          dlclose(dvdcss_library);
+          dvdcss_library = NULL;
+        }
+      break;
+      case DVD_A:
+#ifdef HAVE_DVDCSS_DVDCPXM_H
+        DVDcpxm_open_stream = (dvdcss_t (*)(void *, dvdcss_stream_cb *))
+          dlsym(dvdcss_library, U_S "dvdcss_open_stream");
+        DVDcpxm_open = (dvdcss_t (*)(const char*))
+          dlsym(dvdcss_library, U_S "dvdcss_open");
+        DVDcpxm_close = (int (*)(dvdcss_t))
+          dlsym(dvdcss_library, U_S "dvdcpxm_close");
+        DVDcpxm_seek = (int (*)(dvdcss_t, int, int))
+          dlsym(dvdcss_library, U_S "dvdcpxm_seek");
+        DVDcpxm_read = (int (*)(dvdcss_t, void*, int, int))
+          dlsym(dvdcss_library, U_S "dvdcpxm_read");
+        DVDcpxm_init = (int (*)(dvdcss_t, uint8_t *p_mkb))
+          dlsym(dvdcss_library, U_S "dvdcpxm_init");
+
+        if( ( !DVDcpxm_open || !DVDcpxm_close || !DVDcpxm_seek
+                  || !DVDcpxm_read || !DVDcpxm_init ) && dvda_flag == DVD_A ) {
+          DVDReadLog(priv, logcb, DVD_LOGGER_LEVEL_ERROR,
+                     "Missing symbols in %s, "
+                    "DVD-Audio support not present in libdvdcss", CSS_LIB);
+          dlclose(dvdcss_library);
+          dvdcss_library = NULL;
+        }
+#else /* We are trying to open a DVD-Audio, but we don't have the DVDcss CPXM */
+        DVDReadLog(priv, logcb, DVD_LOGGER_LEVEL_ERROR,
+                "DVD-Audio headers not present, update the DVDCSS library");
+        dlclose(dvdcss_library);
+        dvdcss_library = NULL;
+#endif
+      break;
     }
   }
 #endif /* HAVE_DVDCSS_DVDCSS_H */
@@ -395,11 +596,27 @@ int dvdinput_setup(void *priv, dvd_logger_cb *logcb)
     */
 
     /* libdvdcss wrapper functions */
-    dvdinput_open  = css_open;
-    dvdinput_close = css_close;
-    dvdinput_seek  = css_seek;
-    dvdinput_title = css_title;
-    dvdinput_read  = css_read;
+    switch(dvda_flag){
+      case DVD_V:
+        dvdinput_open  = css_open;
+        dvdinput_close = css_close;
+        dvdinput_seek  = css_seek;
+        dvdinput_title = css_title;
+        dvdinput_read  = css_read;
+        break;
+      case DVD_A:
+#ifdef HAVE_DVDCSS_DVDCPXM_H
+        dvdinput_open  = css_open;
+        dvdinput_close = cpxm_close;
+        dvdinput_seek  = cpxm_seek;
+        dvdinput_title = cpxm_seek; /* cpxm title is just seek */
+        dvdinput_read  = cpxm_read;
+        dvdinput_init  = cpxm_init;
+#else
+        assert(!"libdvdcss compiled without DVD-Audio (CPXM) support");
+#endif
+        break;
+    }
     return 1;
 
   } else {

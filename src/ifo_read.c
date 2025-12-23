@@ -34,6 +34,18 @@
 #include "dvdread_internal.h"
 #include "dvdread/bitreader.h"
 
+#ifndef HAVE_STATIC_ASSERT
+#if defined(_MSC_VER)
+#include <crtdbg.h>
+#define _Static_assert(x, y)  _STATIC_ASSERT(x)
+#else
+#define _Static_assert(x, y) // packed size checks not supported by this compiler
+#endif
+#endif
+
+#define POINTER_SIZE  sizeof(void*)
+
+
 #ifndef DVD_BLOCK_LEN
 #define DVD_BLOCK_LEN 2048
 #endif
@@ -79,7 +91,12 @@ static const uint8_t my_friendly_zeros[2048];
 
 /* Prototypes for internal functions */
 static int ifoRead_VMG(ifo_handle_t *ifofile);
+static int ifoRead_AMG(ifo_handle_t *ifofile);
+/* Can be used to make simple dvd-a playback, no menus*/
+static int ifoRead_SAMG(ifo_handle_t *ifofile);
+
 static int ifoRead_VTS(ifo_handle_t *ifofile);
+static int ifoRead_ATS(ifo_handle_t *ifofile);
 static int ifoRead_PGC(ifo_handle_t *ifofile, pgc_t *pgc, unsigned int offset);
 static int ifoRead_PGC_COMMAND_TBL(ifo_handle_t *ifofile,
                                    pgc_command_tbl_t *cmd_tbl,
@@ -115,6 +132,69 @@ static inline int DVDFileSeekForce_( dvd_file_t *dvd_file, uint32_t offset, int 
 static inline int DVDFileSeek_( dvd_file_t *dvd_file, uint32_t offset ) {
   return (DVDFileSeek(dvd_file, (int)offset) == (int)offset);
 }
+
+#define STRINGIFY_NAME( z )   STRINGIFY_NAME_( z )
+#define STRINGIFY_NAME_( z ) #z
+
+#define CHECK_STRUCT_SIZE(strt, ptrs, size) \
+  _Static_assert(sizeof(strt)  <= size + ptrs * POINTER_SIZE,  STRINGIFY_NAME(strt) " bigger than " STRINGIFY_NAME(size)); \
+  _Static_assert(sizeof(strt)  >= size + ptrs * POINTER_SIZE,  STRINGIFY_NAME(strt) " smaller than " STRINGIFY_NAME(size))
+
+#define CHECK_STRUCT_SIZE_REF(strt, ptrs, size) \
+  _Static_assert(sizeof(strt)  <= size + ptrs * POINTER_SIZE + sizeof(int),  STRINGIFY_NAME(strt) " bigger than " STRINGIFY_NAME(size)); \
+  _Static_assert(sizeof(strt)  >= size + ptrs * POINTER_SIZE + sizeof(int),  STRINGIFY_NAME(strt) " smaller than " STRINGIFY_NAME(size))
+
+/* size checks on packed structures */
+CHECK_STRUCT_SIZE(dvd_time_t,             0, DVD_TIME_SIZE);
+CHECK_STRUCT_SIZE(vm_cmd_t,               0, COMMAND_DATA_SIZE);
+CHECK_STRUCT_SIZE(video_attr_t,           0, VIDEO_ATTR_SIZE);
+CHECK_STRUCT_SIZE(audio_attr_t,           0, AUDIO_ATTR_SIZE);
+CHECK_STRUCT_SIZE(multichannel_ext_t,     0, MULTICHANNEL_EXT_SIZE);
+CHECK_STRUCT_SIZE(subp_attr_t,            0, SUBP_ATTR_SIZE);
+CHECK_STRUCT_SIZE(pgc_command_tbl_t,      3, PGC_COMMAND_TBL_SIZE);
+CHECK_STRUCT_SIZE(cell_playback_t,        0, CELL_PLAYBACK_SIZE);
+CHECK_STRUCT_SIZE(cell_position_t,        0, CELL_POSITION_SIZE);
+CHECK_STRUCT_SIZE(user_ops_t,             0, USER_OPS_SIZE);
+CHECK_STRUCT_SIZE_REF(pgc_t,              4, PGC_SIZE);
+CHECK_STRUCT_SIZE(pgci_srp_t,             1, PGCI_SRP_SIZE);
+CHECK_STRUCT_SIZE_REF(pgcit_t,            1, PGCIT_SIZE);
+CHECK_STRUCT_SIZE(pgci_lu_t,              1, PGCI_LU_SIZE);
+CHECK_STRUCT_SIZE(pgci_ut_t,              1, PGCI_UT_SIZE);
+CHECK_STRUCT_SIZE(cell_adr_t,             0, CELL_ADDR_SIZE);
+CHECK_STRUCT_SIZE(c_adt_t,                1, C_ADT_SIZE);
+CHECK_STRUCT_SIZE(vobu_admap_t,           1, VOBU_ADMAP_SIZE);
+CHECK_STRUCT_SIZE(vmgi_mat_t,             0, VMGI_MAT_SIZE);
+
+CHECK_STRUCT_SIZE(playback_type_t,        0, PLAYBACK_TYPE_SIZE);
+CHECK_STRUCT_SIZE(title_info_t,           0, TITLE_INFO_SIZE);
+CHECK_STRUCT_SIZE(tt_srpt_t,              1, TT_SRPT_SIZE);
+CHECK_STRUCT_SIZE(ptl_mait_country_t,     1, PTL_MAIT_COUNTRY_SIZE);
+CHECK_STRUCT_SIZE(ptl_mait_t,             1, PTL_MAIT_SIZE);
+CHECK_STRUCT_SIZE(vts_attributes_t,       0, VTS_ATTRIBUTES_SIZE);
+
+CHECK_STRUCT_SIZE(vts_atrt_t,             2, VTS_ATRT_SIZE);
+CHECK_STRUCT_SIZE(txtdt_t,                0, TXTDT_SIZE);
+CHECK_STRUCT_SIZE(txtdt_lu_t,             1, TXTDT_LU_SIZE);
+CHECK_STRUCT_SIZE(txtdt_mgi_t,            1, TXTDT_MGI_SIZE);
+CHECK_STRUCT_SIZE(vtsi_mat_t,             0, VTSI_MAT_SIZE);
+CHECK_STRUCT_SIZE(ptt_info_t,             0, PTT_INFO_SIZE);
+CHECK_STRUCT_SIZE(ttu_t,                  1, TTU_SIZE);
+CHECK_STRUCT_SIZE(vts_ptt_srpt_t,         2, VTS_PTT_SRPT_SIZE);
+CHECK_STRUCT_SIZE(vts_tmap_t,             1, VTS_TMAP_SIZE);
+CHECK_STRUCT_SIZE(vts_tmapt_t,            2, VTS_TMAPT_SIZE);
+CHECK_STRUCT_SIZE(samg_chapter_t,         0, SAMG_CHAPTER_SIZE);
+CHECK_STRUCT_SIZE(samg_mat_t,             1, SAMG_MAT_SIZE);
+CHECK_STRUCT_SIZE(amgi_mat_t,             0, AMGI_MAT_SIZE);
+CHECK_STRUCT_SIZE(track_info_t,           0, TRACK_INFO_SIZE);
+CHECK_STRUCT_SIZE(tracks_info_table_t,    1, TRACKS_INFO_TABLE_SIZE);
+CHECK_STRUCT_SIZE(atsi_record_t,          0, ATSI_RECORD_SIZE);
+CHECK_STRUCT_SIZE(atsi_mat_t,             0, ATSI_MAT_SIZE);
+CHECK_STRUCT_SIZE(atsi_title_index_t,     0, ATSI_TITLE_INDEX_SIZE);
+CHECK_STRUCT_SIZE(atsi_track_timestamp_t, 0, ATSI_TRACK_TIMESTAMP_SIZE);
+CHECK_STRUCT_SIZE(atsi_track_pointer_t,   0, ATSI_TRACK_POINTER_SIZE);
+CHECK_STRUCT_SIZE(atsi_title_record_t,    2, ATSI_TITLE_ROW_TABLE_SIZE);
+CHECK_STRUCT_SIZE(atsi_title_table_t,     2, ATSI_TITLE_TABLE_SIZE);
+CHECK_STRUCT_SIZE(downmix_coeff_t,        0, DOWNMIX_COEFF_SIZE);
 
 static void read_video_attr(video_attr_t *va) {
   getbits_state_t state;
@@ -310,7 +390,7 @@ static ifo_handle_t *ifoOpenFileOrBackup(dvd_reader_t *ctx, int title,
   struct ifo_handle_private_s *ifop;
   dvd_read_domain_t domain = backup ? DVD_READ_INFO_BACKUP_FILE
                                     : DVD_READ_INFO_FILE;
-  char ifo_filename[13];
+  char ifo_filename[MAX_UDF_FILE_NAME_LEN];
 
   ifop = calloc(1, sizeof(*ifop));
   if(!ifop)
@@ -325,20 +405,22 @@ static ifo_handle_t *ifoOpenFileOrBackup(dvd_reader_t *ctx, int title,
   }
 
   if (title)
-    snprintf(ifo_filename, 13, "VTS_%02d_0.%s", title, backup ? "BUP" : "IFO");
+    snprintf(ifo_filename, 13, "%cTS_%02d_0.%s", STREAM_TYPE_STRING( ctx->dvd_type )
+             ,title, backup ? "BUP" : "IFO");
   else
-    snprintf(ifo_filename, 13, "VIDEO_TS.%s", backup ? "BUP" : "IFO");
+    snprintf(ifo_filename, 13, "%s_TS.%s", DVD_TYPE_STRING( ctx->dvd_type ), backup ? "BUP" : "IFO" );
 
   if(!ifop->file) {
     Log1(ctx, "Can't open file %s.", ifo_filename);
     free(ifop);
     return NULL;
   }
-
+ 
   ifo_handle_t *ifofile = &ifop->handle;
   /* First check if this is a VMGI file. */
   if(ifoRead_VMG(ifofile)) {
 
+    ifofile->ifo_format=IFO_VIDEO;
     /* These are both mandatory. */
     if(!ifoRead_FP_PGC(ifofile) || !ifoRead_TT_SRPT(ifofile))
       goto ifoOpen_fail;
@@ -353,12 +435,13 @@ static ifo_handle_t *ifoOpenFileOrBackup(dvd_reader_t *ctx, int title,
     ifoRead_TXTDT_MGI(ifofile);
     ifoRead_C_ADT(ifofile);
     ifoRead_VOBU_ADMAP(ifofile);
-
+    
     return ifofile;
   }
 
   if(ifoRead_VTS(ifofile)) {
 
+    ifofile->ifo_format=IFO_VIDEO;
     if(!ifoRead_VTS_PTT_SRPT(ifofile) || !ifoRead_PGCIT(ifofile))
       goto ifoOpen_fail;
 
@@ -368,6 +451,34 @@ static ifo_handle_t *ifoOpenFileOrBackup(dvd_reader_t *ctx, int title,
     ifoRead_VOBU_ADMAP(ifofile);
 
     if(!ifoRead_TITLE_C_ADT(ifofile) || !ifoRead_TITLE_VOBU_ADMAP(ifofile))
+      goto ifoOpen_fail;
+
+    return ifofile;
+  }
+  
+  if(ifoRead_AMG(ifofile)){
+    ifofile->ifo_format=IFO_AUDIO;
+    /* same function for both tables, will not be the same table in the case of non hybrid discs */
+    if(!ifoRead_TIF(ifofile,1))
+      goto ifoOpen_fail;
+    if(!ifoRead_TIF(ifofile,2))
+      goto ifoOpen_fail;
+
+    /* Should read SAMG as it contains location to AOB pointers */
+    ifop->file = DVDOpenFile(ctx, 2, DVD_READ_SAMG_INFO);
+    if(!ifop->file)
+      goto ifoOpen_fail;
+    if(!ifoRead_SAMG(ifofile))
+      goto ifoOpen_fail;
+
+    return ifofile;
+  }
+
+
+  if(ifoRead_ATS(ifofile)){
+    ifofile->ifo_format=IFO_AUDIO;
+
+    if(!ifoRead_TT(ifofile))
       goto ifoOpen_fail;
 
     return ifofile;
@@ -382,18 +493,18 @@ ifoOpen_fail:
 static void ifoSetBupFlag(dvd_reader_t *ctx, int title)
 {
     if(title > 63)
-        ctx->ifoBUPflags[0] |= 1 << (title - 64);
+        ctx->ifoBUPflags[0] |= UINT64_C(1) << (title - 64);
     else
-        ctx->ifoBUPflags[1] |= 1 << title;
+        ctx->ifoBUPflags[1] |= UINT64_C(1) << title;
 }
 
 static int ifoGetBupFlag(const dvd_reader_t *ctx, int title)
 {
     int bupflag;
     if(title > 63)
-        bupflag = !! (ctx->ifoBUPflags[0] & (1 << (title - 64)));
+        bupflag = !! (ctx->ifoBUPflags[0] & (UINT64_C(1) << (title - 64)));
     else
-        bupflag = !! (ctx->ifoBUPflags[1] & (1 << title));
+        bupflag = !! (ctx->ifoBUPflags[1] & (UINT64_C(1) << title));
     return bupflag;
 }
 
@@ -427,15 +538,19 @@ ifo_handle_t *ifoOpenVMGI(dvd_reader_t *ctx) {
     ifop->ctx = ctx;
     ifop->file = DVDOpenFile(ctx, 0, domain);
     if(!ifop->file) { /* Should really catch any error */
-      Log1(ctx, "Can't open file VIDEO_TS.%s.", ext);
+      Log1(ctx, "Can't open file %s_TS.%s.", 
+           DVD_TYPE_STRING( ctx->dvd_type ), ext);
       free(ifop);
       return NULL;
     }
 
-    if(ifoRead_VMG(&ifop->handle))
+    if((ctx->dvd_type == DVD_V ? ifoRead_VMG : ifoRead_AMG)(&ifop->handle)){
+      ifop->handle.ifo_format = ctx->dvd_type == DVD_V ? IFO_VIDEO : IFO_AUDIO;
       return &ifop->handle;
+     }
 
-    Log1(ctx, "ifoOpenVMGI(): Invalid main menu IFO (VIDEO_TS.%s).", ext);
+    Log1(ctx, "ifoOpenVMGI(): Invalid main menu IFO (%s_TS.%s).", 
+         DVD_TYPE_STRING( ctx->dvd_type ), ext);
     ifoClose(&ifop->handle);
   }
   return NULL;
@@ -463,47 +578,91 @@ ifo_handle_t *ifoOpenVTSI(dvd_reader_t *ctx, int title) {
     ifop->file = DVDOpenFile(ctx, title, domain);
     /* Should really catch any error */
     if(!ifop->file) {
-      Log1(ctx, "Can't open file VTS_%02d_0.%s.", title, ext);
+      Log1(ctx, "Can't open file %cTS_%02d_0.%s.",
+           STREAM_TYPE_STRING( ctx->dvd_type ), title, ext);
       free(ifop);
       continue;
     }
 
-    if(ifoRead_VTS(&ifop->handle) && ifop->handle.vtsi_mat)
-      return &ifop->handle;
+      if ((ctx->dvd_type == DVD_V
+              ? (ifoRead_VTS(&ifop->handle) && ifop->handle.vtsi_mat)
+              : (ifoRead_ATS(&ifop->handle) && ifop->handle.atsi_mat))) {
+        ifop->handle.ifo_format = ctx->dvd_type == DVD_V ? IFO_VIDEO : IFO_AUDIO;
+        return &ifop->handle;
+      }
 
-    Log1(ctx, "Invalid IFO for title %d (VTS_%02d_0.%s).",
-            title, title, ext);
+    Log1(ctx, "Invalid IFO for title %d (%cTS_%02d_0.%s).",
+            title, STREAM_TYPE_STRING( ctx->dvd_type ), title, ext);
     ifoClose(&ifop->handle);
   }
 
   return NULL;
 }
 
+void ifoFree_TT(ifo_handle_t *ifofile){
+  if(!ifofile)
+    return;
+
+  if (ifofile->atsi_title_table) {
+    for (int j=0;j<ifofile->atsi_title_table->nr_titles;j++){
+      free((ifofile->atsi_title_table->atsi_title_row_tables+j)->atsi_track_pointer_rows);
+      free((ifofile->atsi_title_table->atsi_title_row_tables+j)->atsi_track_timestamp_rows);
+    }
+    free(ifofile->atsi_title_table->atsi_title_row_tables);
+    free(ifofile->atsi_title_table->atsi_index_rows);
+    free(ifofile->atsi_title_table);
+    ifofile->atsi_title_table= NULL;
+  }
+}
 
 void ifoClose(ifo_handle_t *ifofile) {
   if(!ifofile)
     return;
 
-  ifoFree_VOBU_ADMAP(ifofile);
-  ifoFree_TITLE_VOBU_ADMAP(ifofile);
-  ifoFree_C_ADT(ifofile);
-  ifoFree_TITLE_C_ADT(ifofile);
-  ifoFree_TXTDT_MGI(ifofile);
-  ifoFree_VTS_ATRT(ifofile);
-  ifoFree_PTL_MAIT(ifofile);
-  ifoFree_PGCI_UT(ifofile);
-  ifoFree_TT_SRPT(ifofile);
-  ifoFree_FP_PGC(ifofile);
-  ifoFree_PGCIT(ifofile);
-  ifoFree_VTS_PTT_SRPT(ifofile);
-  ifoFree_VTS_TMAPT(ifofile);
+  switch(ifofile->ifo_format) {
+    case IFO_VIDEO:
+      ifoFree_VOBU_ADMAP(ifofile);
+      ifoFree_TITLE_VOBU_ADMAP(ifofile);
+      ifoFree_C_ADT(ifofile);
+      ifoFree_TITLE_C_ADT(ifofile);
+      ifoFree_TXTDT_MGI(ifofile);
+      ifoFree_VTS_ATRT(ifofile);
+      ifoFree_PTL_MAIT(ifofile);
+      ifoFree_PGCI_UT(ifofile);
+      ifoFree_TT_SRPT(ifofile);
+      ifoFree_FP_PGC(ifofile);
+      ifoFree_PGCIT(ifofile);
+      ifoFree_VTS_PTT_SRPT(ifofile);
+      ifoFree_VTS_TMAPT(ifofile);
 
-  if(ifofile->vmgi_mat)
-    free(ifofile->vmgi_mat);
+      if(ifofile->vmgi_mat)
+        free(ifofile->vmgi_mat);
 
-  if(ifofile->vtsi_mat)
-    free(ifofile->vtsi_mat);
+      if(ifofile->vtsi_mat)
+        free(ifofile->vtsi_mat);
+    break;
+    case IFO_AUDIO:
+      if(ifofile->amgi_mat)
+        free(ifofile->amgi_mat);
 
+      if(ifofile->atsi_mat)
+        free(ifofile->atsi_mat);
+
+      if(ifofile->samg_mat){
+        free(ifofile->samg_mat->samg_chapters);
+        free(ifofile->samg_mat);
+      }
+
+      if(ifofile->info_table_first_sector){
+        free(ifofile->info_table_first_sector->tracks_info);
+        free(ifofile->info_table_first_sector);
+      }
+      if(ifofile->atsi_title_table)
+        ifoFree_TT(ifofile);
+      break;
+    case IFO_UNKNOWN:
+      break;
+  }
   struct ifo_handle_private_s *ifop = PRIV(ifofile);
   DVDCloseFile(ifop->file);
   free(ifop);
@@ -519,6 +678,7 @@ static int ifoRead_VMG(ifo_handle_t *ifofile) {
     return 0;
 
   ifofile->vmgi_mat = vmgi_mat;
+  ifofile->ifo_format= IFO_VIDEO;
 
   if(!DVDFileSeek_(ifop->file, 0)) {
     free(ifofile->vmgi_mat);
@@ -599,6 +759,323 @@ static int ifoRead_VMG(ifo_handle_t *ifofile) {
 
   CHECK_VALUE(vmgi_mat->nr_of_vmgm_audio_streams <= 1);
   CHECK_VALUE(vmgi_mat->nr_of_vmgm_subp_streams <= 1);
+
+  return 1;
+}
+
+static int ifoRead_SAMG(ifo_handle_t *ifofile) {
+  struct ifo_handle_private_s *ifop = PRIV(ifofile);
+  samg_mat_t *samg_mat;
+
+  samg_mat = calloc(1, sizeof(samg_mat_t));
+  if(!samg_mat)
+    return 0;
+
+
+  ifofile->samg_mat = samg_mat;
+
+  if(!DVDFileSeek_(ifop->file, 0)) {
+    free(ifofile->samg_mat);
+    ifofile->samg_mat = NULL;
+    return 0;
+  }
+
+  if(!DVDReadBytes(ifop->file, samg_mat, SAMG_MAT_SIZE)) {
+    free(ifofile->samg_mat);
+    ifofile->samg_mat = NULL;
+    return 0;
+  }
+
+  if(strncmp("DVDAUDIOSAPP", samg_mat->samg_identifier, 12) != 0) {
+    free(ifofile->samg_mat);
+    ifofile->samg_mat = NULL;
+    return 0;
+  }
+ 
+  B2N_16(samg_mat->nr_chapters);
+  B2N_16(samg_mat->specification_version);
+
+  samg_mat->samg_chapters = calloc(samg_mat->nr_chapters, sizeof(samg_chapter_t));
+  if(!samg_mat->samg_chapters) {
+    free(ifofile->samg_mat);
+    ifofile->samg_mat = NULL;
+    return 0;
+  }
+
+  if(!DVDReadBytes(ifop->file, samg_mat->samg_chapters, 
+                   samg_mat->nr_chapters * sizeof(samg_chapter_t))) {
+    free(ifofile->samg_mat->samg_chapters);
+    free(ifofile->samg_mat);
+    ifofile->samg_mat = NULL;
+    return 0;
+  }
+
+  for (int i = 0; i < samg_mat->nr_chapters; i++) {
+    samg_chapter_t *index = &samg_mat->samg_chapters[i];
+    CHECK_ZERO(index->zero_1);
+    B2N_32(index->timestamp_pts);
+    B2N_32(index->chapter_len);
+    CHECK_ZERO(index->zero_2);
+    B2N_32(index->start_sector_1);
+    B2N_32(index->start_sector_2);
+    B2N_32(index->end_sector);
+    CHECK_ZERO(index->zero_3);
+  }
+
+  return 1;
+}
+
+int ifoRead_TT(ifo_handle_t *ifofile) {
+
+  struct ifo_handle_private_s *ifop = PRIV(ifofile);
+  atsi_title_table_t *atsi_title_table;
+
+  atsi_title_table= calloc(1, sizeof(atsi_title_table_t));
+
+  if(!atsi_title_table)
+    return 0;
+
+  ifofile->atsi_title_table = atsi_title_table;
+
+  if(!DVDFileSeek_(ifop->file, DVD_BLOCK_LEN)) {
+    free(ifofile->atsi_title_table);
+    ifofile->atsi_title_table = NULL;
+    return 0;
+  }
+
+  if(!DVDReadBytes(ifop->file, atsi_title_table, ATSI_TITLE_TABLE_SIZE)) {
+    free(ifofile->atsi_title_table);
+    ifofile->atsi_title_table = NULL;
+    return 0;
+  }
+
+  B2N_16(atsi_title_table->nr_titles);
+  B2N_32(atsi_title_table->last_byte_address);
+
+  atsi_title_table->atsi_index_rows = calloc(atsi_title_table->nr_titles,sizeof(atsi_title_index_t));
+  if(!atsi_title_table->atsi_index_rows) {
+    free(ifofile->atsi_title_table);
+    ifofile->atsi_title_table = NULL;
+    return 0;
+  }
+
+
+  if(!DVDReadBytes(ifop->file, atsi_title_table->atsi_index_rows, 
+                   atsi_title_table->nr_titles * sizeof(atsi_title_index_t))) {
+    free(ifofile->atsi_title_table->atsi_index_rows);
+    free(ifofile->atsi_title_table);
+    ifofile->atsi_title_table = NULL;
+    return 0;
+  }
+  
+  for(int i=0; i<atsi_title_table->nr_titles; i++)
+    B2N_32(atsi_title_table->atsi_index_rows[i].offset_record_table);
+  
+  
+  atsi_title_table->atsi_title_row_tables = calloc(atsi_title_table->nr_titles, sizeof(atsi_title_record_t));
+
+  if(!atsi_title_table->atsi_title_row_tables) {
+    free(ifofile->atsi_title_table->atsi_index_rows);
+    free(ifofile->atsi_title_table);
+    ifofile->atsi_title_table = NULL;
+    return 0;
+  }
+
+  int i;
+  for (i=0; i < atsi_title_table->nr_titles; i++){
+    atsi_title_record_t *index = (atsi_title_table->atsi_title_row_tables + i);
+
+    uint32_t record_offset = (atsi_title_table->atsi_index_rows+i)->offset_record_table;
+    if(!DVDFileSeek_(ifop->file, record_offset + DVD_BLOCK_LEN))
+      goto fail_audio;
+
+    if(!DVDReadBytes(ifop->file, index, ATSI_TITLE_ROW_TABLE_SIZE))
+      goto fail_audio;
+
+    B2N_16(index->start_sector_pointers_table);
+    B2N_32(index->length_pts);
+    int nr_tracks=index->nr_tracks;
+    int nr_pointer_records = index->nr_pointer_records;
+
+    index->atsi_track_timestamp_rows = calloc(nr_tracks, sizeof(atsi_track_timestamp_t));
+    if(!index->atsi_track_timestamp_rows)
+      goto fail_audio;
+
+    index->atsi_track_pointer_rows = calloc(nr_pointer_records, sizeof(atsi_track_pointer_t));
+    if(!index->atsi_track_pointer_rows)
+      goto fail_audio;
+
+    if(!DVDReadBytes(ifop->file, index->atsi_track_timestamp_rows,
+                     nr_tracks * sizeof(atsi_track_timestamp_t))) {
+      free(index->atsi_track_timestamp_rows);
+      goto fail_audio;
+    }
+
+    if(!DVDFileSeek_(ifop->file, (atsi_title_table->atsi_index_rows + i)->offset_record_table
+                     + index->start_sector_pointers_table + DVD_BLOCK_LEN)) {
+      free(index->atsi_track_timestamp_rows);
+      free(index->atsi_track_pointer_rows);
+      goto fail_audio;
+    }
+
+    if(!DVDReadBytes(ifop->file, index->atsi_track_pointer_rows,
+                     nr_pointer_records * sizeof(atsi_track_pointer_t))) {
+      free(index->atsi_track_timestamp_rows);
+      free(index->atsi_track_pointer_rows);
+      goto fail_audio;
+    }
+    
+    for (int j = 0; j<nr_tracks; j++) {
+      CHECK_ZERO(index->atsi_track_timestamp_rows[j].zero);
+      B2N_32(index->atsi_track_timestamp_rows[j].first_pts_of_track);
+      B2N_32(index->atsi_track_timestamp_rows[j].length_pts_of_track);
+    }
+
+    for (int j = 0; j<nr_pointer_records; j++) {
+      B2N_32(index->atsi_track_pointer_rows[j].start_sector);
+      B2N_32(index->atsi_track_pointer_rows[j].end_sector);
+    }
+
+    /* Sanity Check */
+    CHECK_VALUE( index->start_sector_pointers_table
+                 == ( ATSI_TITLE_ROW_TABLE_SIZE 
+                 + index->nr_tracks * ATSI_TRACK_TIMESTAMP_SIZE ) );
+
+  }
+  return 1;
+
+  fail_audio:
+      for (int j = 0; j < i; j++){
+        free((atsi_title_table->atsi_title_row_tables + j)->atsi_track_pointer_rows);
+        free((atsi_title_table->atsi_title_row_tables + j)->atsi_track_timestamp_rows);
+      }
+      free(atsi_title_table->atsi_title_row_tables);
+      free(ifofile->atsi_title_table->atsi_index_rows);
+      free(ifofile->atsi_title_table);
+      ifofile->atsi_title_table = NULL;
+      return 0;
+}
+
+int ifoRead_TIF(ifo_handle_t *ifofile, int sector_offset) {
+  /* check early if sector_offset corresponds to one of the tables */
+  if (sector_offset != 2 && sector_offset != 1)
+    return 0;
+
+  struct ifo_handle_private_s *ifop = PRIV(ifofile);
+  tracks_info_table_t *tracks_info_table;
+
+  tracks_info_table= calloc(1, sizeof(tracks_info_table_t));
+  if(!tracks_info_table)
+    return 0;
+
+  if(!DVDFileSeek_(ifop->file,DVD_BLOCK_LEN * sector_offset)) {
+    free(tracks_info_table);
+    return 0;
+  }
+
+  if(!DVDReadBytes(ifop->file, tracks_info_table,TRACKS_INFO_TABLE_SIZE)) {
+    free(tracks_info_table);
+    return 0;
+  }
+
+  B2N_16(tracks_info_table->nr_of_titles);
+  B2N_16(tracks_info_table->last_byte_in_table);
+
+  tracks_info_table->tracks_info = calloc(tracks_info_table->nr_of_titles,sizeof(track_info_t));
+  if(!tracks_info_table->tracks_info) {
+    free(tracks_info_table);
+    return 0;
+  }
+
+  if(!DVDReadBytes(ifop->file, tracks_info_table->tracks_info,
+                   tracks_info_table->nr_of_titles * sizeof(track_info_t))) {
+    free(tracks_info_table->tracks_info);
+    free(tracks_info_table);
+    return 0;
+  }
+
+  /* the second table is an audio_ts only table, the first is audio_ts, video_ts, strangly the nr_titles in second table doesnt match up with the true nr_titles for this table. Need to subtract video titles*/
+  for(int i=0; i<tracks_info_table->nr_of_titles; i++) {
+    if(tracks_info_table->tracks_info[i].type_and_rank==0 && sector_offset == 2) {
+      tracks_info_table->tracks_info = realloc(tracks_info_table->tracks_info, i * sizeof(track_info_t));
+      tracks_info_table->nr_of_titles = i;
+      break;
+    }
+    B2N_32(tracks_info_table->tracks_info[i].len_audio_zone_pts);
+    CHECK_ZERO(tracks_info_table->tracks_info[i].zero_1);
+    B2N_32(tracks_info_table->tracks_info[i].ts_pointer_relative_sector);
+  }
+
+  /* sanity check */
+  /* sector table two's size and end byte are always the same as sector one's table
+   * even though it will be equal to or smaller, since it only lists audio titles 
+   * sector two's table has been resized in the ifo to match it's true size */
+  if(sector_offset == 1)
+    CHECK_VALUE( (TRACKS_INFO_TABLE_SIZE + 
+                  tracks_info_table->nr_of_titles * TRACK_INFO_SIZE -
+                  1) == tracks_info_table->last_byte_in_table );
+
+  switch(sector_offset) {
+    case 1:
+      ifofile->info_table_first_sector = tracks_info_table;
+      break;
+    case 2:
+      ifofile->info_table_second_sector = tracks_info_table;
+      break;
+  }
+
+  return 1;
+}
+
+
+static int ifoRead_AMG(ifo_handle_t *ifofile) {
+  struct ifo_handle_private_s *ifop = PRIV(ifofile);
+  amgi_mat_t *amgi_mat;
+
+  amgi_mat = calloc(1, sizeof(amgi_mat_t));
+  if(!amgi_mat)
+    return 0;
+
+  ifofile->amgi_mat = amgi_mat;
+
+  if(!DVDFileSeek_(ifop->file, 0)) {
+    free(ifofile->amgi_mat);
+    ifofile->amgi_mat = NULL;
+    return 0;
+  }
+
+  if(!DVDReadBytes(ifop->file, amgi_mat, sizeof(amgi_mat_t))) {
+    free(ifofile->amgi_mat);
+    ifofile->amgi_mat = NULL;
+    return 0;
+  }
+
+  if(strncmp("DVDAUDIO-AMG", amgi_mat->amg_identifier, 12) != 0) {
+    free(ifofile->amgi_mat);
+    ifofile->amgi_mat = NULL;
+    return 0;
+  }
+  
+  /* Should be some checks and conversions here, will see about this later*/
+  B2N_32(amgi_mat->audio_sv_ifo_relative_p);
+  B2N_32(amgi_mat->amg_end_byte_address);
+  B2N_32(amgi_mat->amg_start_sector);
+  B2N_32(amgi_mat->amgi_last_sector);
+  B2N_16(amgi_mat->amg_nr_of_volumes);
+  B2N_16(amgi_mat->specification_version);
+  B2N_16(amgi_mat->amg_this_volume_nr);
+  B2N_16(amgi_mat->amg_nr_of_zones);
+  CHECK_ZERO(amgi_mat->zero_1);
+  CHECK_ZERO(amgi_mat->zero_2);
+  CHECK_ZERO(amgi_mat->zero_3);
+  CHECK_ZERO(amgi_mat->zero_4);
+  CHECK_ZERO(amgi_mat->zero_5);
+  CHECK_ZERO(amgi_mat->zero_6);
+  CHECK_ZERO(amgi_mat->zero_7);
+  CHECK_ZERO(amgi_mat->zero_8);
+  CHECK_ZERO(amgi_mat->zero_9);
+  CHECK_ZERO(amgi_mat->zero_10);
+  CHECK_VALUE(amgi_mat->specification_version == 0x0012);
 
   return 1;
 }
@@ -719,6 +1196,59 @@ static int ifoRead_VTS(ifo_handle_t *ifofile) {
   return 1;
 }
 
+static int ifoRead_ATS(ifo_handle_t *ifofile) {
+  struct ifo_handle_private_s *ifop = PRIV(ifofile);
+  atsi_mat_t *atsi_mat;
+
+  atsi_mat = calloc(1, sizeof(atsi_mat_t));
+  if(!atsi_mat)
+    return 0;
+
+  ifofile->atsi_mat = atsi_mat;
+
+  if(!DVDFileSeek_(ifop->file, 0)) {
+    free(ifofile->atsi_mat);
+    ifofile->atsi_mat = NULL;
+    return 0;
+  }
+
+  if(!(DVDReadBytes(ifop->file, atsi_mat, sizeof(atsi_mat_t)))) {
+    free(ifofile->atsi_mat);
+    ifofile->atsi_mat = NULL;
+    return 0;
+  }
+
+  if(strncmp("DVDAUDIO-ATS", atsi_mat->ats_identifier, 12) != 0) {
+    free(ifofile->atsi_mat);
+    ifofile->atsi_mat = NULL;
+    return 0;
+  }
+
+  for (int i=0; i < DOWNMIX_COEFF_MAX_SIZE; i++) {
+    CHECK_ZERO(atsi_mat->downmix_coefficients[i].zero_1);
+    CHECK_ZERO(atsi_mat->downmix_coefficients[i].zero_2);
+  }
+  
+
+  B2N_32(atsi_mat->ats_last_sector);
+  B2N_32(atsi_mat->atsi_last_sector);
+  B2N_32(atsi_mat->atst_aobs);
+  B2N_32(atsi_mat->atsi_last_byte);
+  B2N_32(atsi_mat->ats_pgci_ut);
+  B2N_32(atsi_mat->vts_tmapt);
+  B2N_32(atsi_mat->vtsm_c_adt);
+  B2N_32(atsi_mat->vtsm_vobu_admap);
+  B2N_32(atsi_mat->vts_c_adt);
+  B2N_32(atsi_mat->vts_vobu_admap);
+
+
+  CHECK_ZERO(atsi_mat->zero_1);
+  CHECK_ZERO(atsi_mat->zero_2);
+  CHECK_ZERO(atsi_mat->zero_3);
+  CHECK_ZERO(atsi_mat->zero_4);
+
+  return 1;
+}
 
 static int ifoRead_PGC_COMMAND_TBL(ifo_handle_t *ifofile,
                                    pgc_command_tbl_t *cmd_tbl,
@@ -733,8 +1263,11 @@ static int ifoRead_PGC_COMMAND_TBL(ifo_handle_t *ifofile,
   B2N_16(cmd_tbl->nr_of_pre);
   B2N_16(cmd_tbl->nr_of_post);
   B2N_16(cmd_tbl->nr_of_cell);
+  B2N_16(cmd_tbl->last_byte);
 
   CHECK_VALUE(cmd_tbl->nr_of_pre + cmd_tbl->nr_of_post + cmd_tbl->nr_of_cell<= 255);
+  CHECK_VALUE((cmd_tbl->nr_of_pre + cmd_tbl->nr_of_post + cmd_tbl->nr_of_cell) * COMMAND_DATA_SIZE
+              + PGC_COMMAND_TBL_SIZE <= cmd_tbl->last_byte + 1);
 
   if(cmd_tbl->nr_of_pre != 0) {
     unsigned int pre_cmds_size  = cmd_tbl->nr_of_pre * COMMAND_DATA_SIZE;
@@ -1240,7 +1773,7 @@ int ifoRead_VTS_PTT_SRPT(ifo_handle_t *ifofile) {
     CHECK_VALUE(n % 4 == 0);
 
     vts_ptt_srpt->title[i].nr_of_ptts = n / 4;
-    vts_ptt_srpt->title[i].ptt = calloc(n, sizeof(ptt_info_t));
+    vts_ptt_srpt->title[i].ptt = calloc(n / 4, sizeof(ptt_info_t));
     if(!vts_ptt_srpt->title[i].ptt) {
       for(n = 0; n < i; n++)
         free(vts_ptt_srpt->title[n].ptt);
@@ -1891,6 +2424,11 @@ static int ifoRead_PGCIT_internal(ifo_handle_t *ifofile, pgcit_t *pgcit,
      Titles with 0 PTTs. */
   CHECK_VALUE(pgcit->nr_of_pgci_srp < 10000); /* ?? seen max of 1338 */
 
+  if (pgcit->nr_of_pgci_srp == 0) {
+    pgcit->pgci_srp = NULL;
+    return 1;
+  }
+
   info_length = pgcit->nr_of_pgci_srp * PGCI_SRP_SIZE;
   data = calloc(1, info_length);
   if(!data)
@@ -1937,7 +2475,7 @@ static int ifoRead_PGCIT_internal(ifo_handle_t *ifofile, pgcit_t *pgcit,
     if(!ifoRead_PGC(ifofile, pgcit->pgci_srp[i].pgc,
                     offset + pgcit->pgci_srp[i].pgc_start_byte)) {
       Log0(ifop->ctx, "Unable to read invalid PCG");
-      //E-One releases provide boggus PGC, ie: out of bound start_byte
+      //E-One releases provide bogus PGC, ie: out of bound start_byte
       free(pgcit->pgci_srp[i].pgc);
       pgcit->pgci_srp[i].pgc = NULL;
     }
@@ -2265,7 +2803,7 @@ int ifoRead_VTS_ATRT(ifo_handle_t *ifofile) {
       return 0;
     }
 
-    /* This assert cant be in ifoRead_VTS_ATTRIBUTES */
+    /* This assert can't be in ifoRead_VTS_ATTRIBUTES */
     CHECK_VALUE(offset + vts_atrt->vts[i].last_byte <= vts_atrt->last_byte + 1);
     /* Is this check correct? */
   }

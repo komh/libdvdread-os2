@@ -32,7 +32,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
+#ifndef _MSC_VER
+# include <strings.h>
+#endif
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -75,7 +77,6 @@ static int DVDReadLBUDF( dvd_reader_t *ctx, uint32_t lb_number,
 
 struct Partition {
   int valid;
-  char VolumeDesc[128];
   uint16_t Flags;
   uint16_t Number;
   char Contents[32];
@@ -325,7 +326,7 @@ static int SetUDFCache(dvd_reader_t *ctx, UDFCacheType type,
                   | ((uint32_t)data[(p) + 1] << 8)      \
                   | ((uint32_t)data[(p) + 2] << 16)     \
                   | ((uint32_t)data[(p) + 3] << 24))
-/* This is wrong with regard to endianess */
+/* This is wrong with regard to endianness */
 #define GETN(p, n, target) memcpy(target, &data[p], n)
 
 static int Unicodedecode( uint8_t *data, int len, char *target )
@@ -414,10 +415,9 @@ static int UDFPartition( uint8_t *data, uint16_t *Flags, uint16_t *Number,
  * Reads the volume descriptor and checks the parameters.  Returns 0 on OK, 1
  * on error.
  */
-static int UDFLogVolume( uint8_t *data, char *VolumeDescriptor )
+static int UDFLogVolume( uint8_t *data )
 {
   uint32_t lbsize;
-  Unicodedecode(&data[84], 128, VolumeDescriptor);
   lbsize = GETN4(212);  /* should be 2048 */
   /* MT_L = GETN4(264);  */  /* should be 6 */
   /* N_PM = GETN4(268);  */  /* should be 1 */
@@ -774,7 +774,6 @@ static int UDFFindPartition( dvd_reader_t *ctx, int partnum,
 
   part->valid = 0;
   volvalid = 0;
-  part->VolumeDesc[ 0 ] = '\0';
   i = 1;
   do {
     /* Find Volume Descriptor */
@@ -799,7 +798,7 @@ static int UDFFindPartition( dvd_reader_t *ctx, int partnum,
         part->valid = ( partnum == part->Number );
       } else if( ( TagID == LogicalVolumeDescriptor ) && ( !volvalid ) ) {
         /* Logical Volume Descriptor */
-        if( UDFLogVolume( LogBlock, part->VolumeDesc ) ) {
+        if( UDFLogVolume( LogBlock ) ) {
           /* TODO: sector size wrong! */
         } else
           volvalid = 1;
@@ -888,7 +887,7 @@ uint32_t UDFFindFile( dvd_reader_t *ctx, const char *filename,
         return 0;
       if( !UDFMapICB( ctx, ICB, &filetype, &partition, &File ) )
         return 0;
-      if(!strcmp(token, "VIDEO_TS"))
+      if(!strcmp(token, DVD_TYPE_STRING( ctx->dvd_type ) ))
         cache_file_info = 1;
       token = strtok( NULL, "/" );
     }
